@@ -53,7 +53,11 @@ const server = new McpServer(
       "Счета (места хранения), категории, источники и теги можно указывать по id или по названию. " +
       "Долговые счета (люди, банки) тоже можно указывать как счёт: перевод на долговой счёт = дал в долг / вернул долг. " +
       "Перед добавлением операции, если не уверен в названии категории/счёта, вызови list_categories / list_accounts. " +
-      (readOnly ? "Сервер запущен в режиме только чтения." : "Перед удалением или изменением операций подтверждай действие у пользователя."),
+      "Банковские SMS и push можно разобрать через parse_bank_text (правилами автоввода сервиса). " +
+      (readOnly
+        ? "Сервер запущен в режиме только чтения."
+        : "Перед удалением или изменением операций, категорий, счетов, тегов и накоплений подтверждай действие у пользователя; " +
+          "вместо удаления категории или счёта предлагай скрыть её (update_object hidden=true)."),
   },
 );
 
@@ -246,6 +250,49 @@ server.registerTool(
   wrap((a) => api().report({ ...mapFilter(a), groupBy: a.group_by, average: a.average, currency: a.currency })),
 );
 
+server.registerTool(
+  "list_savings",
+  {
+    title: "Накопления и списки покупок",
+    description:
+      "Цели накоплений (goals: целевая сумма, счёт, срок, взнос за период) и списки покупок (shopping_lists) с позициями. " +
+      "Id позиций нужны для update_savings_item / delete_savings_item.",
+    inputSchema: {},
+    annotations: { readOnlyHint: true },
+  },
+  wrap(() => api().savings()),
+);
+
+server.registerTool(
+  "parse_bank_text",
+  {
+    title: "Разобрать SMS / push банка",
+    description:
+      "Разобрать тексты банковских SMS или push-уведомлений правилами автоввода сервиса (те же, что в веб-версии и приложении): " +
+      "тип операции, сумма, валюта, дата, счёт, категория. По умолчанию только предпросмотр" +
+      (readOnly ? "." : "; save=true записывает распознанные расходы, доходы и переводы. Повторный вызов с save=true создаст дубли.") +
+      " account/category/source/to_account — значения по умолчанию, когда правило не сработало.",
+    inputSchema: {
+      texts: z.array(z.string().min(1)).min(1).max(100).describe("Тексты SMS / push, по одному на элемент"),
+      account: idOrName.optional().describe("Счёт по умолчанию"),
+      category: idOrName.optional().describe("Категория расходов по умолчанию"),
+      source: idOrName.optional().describe("Источник дохода по умолчанию"),
+      to_account: idOrName.optional().describe("Счёт зачисления по умолчанию (для переводов, снятия наличных)"),
+      ...(readOnly ? {} : { save: z.boolean().optional().describe("Записать распознанные операции (по умолчанию false — предпросмотр)") }),
+    },
+    annotations: { readOnlyHint: readOnly },
+  },
+  wrap((a) =>
+    api().parseText(a.texts, {
+      account: a.account,
+      category: a.category,
+      source: a.source,
+      toAccount: a.to_account,
+      save: !readOnly && a.save === true,
+    }),
+  ),
+);
+
 // ---- write tools
 if (!readOnly) {
   const common = {
@@ -387,6 +434,94 @@ if (!readOnly) {
       },
     },
     wrap((a) => api().createObject(a.kind, { name: a.name, parent: a.parent, description: a.description })),
+  );
+
+  const objectKind = z
+    .enum(["category", "source", "account", "tag"])
+    .describe("category — категория расходов, source — источник дохода, account — счёт (включая долговые), tag — тег");
+
+  server.registerTool(
+    "update_object",
+    {
+      title: "Изменить категорию / источник / счёт / тег",
+      description:
+        "Переименовать, перенести к другому родителю, скрыть / показать или изменить описание категории, источника, счёта или тега. " +
+        "Меняются только переданные поля. Скрытие безопаснее удаления: история операций остаётся.",
+      inputSchema: {
+        kind: objectKind,
+        target: idOrName.describe("Что меняем (id или название)"),
+        name: z.string().min(1).optional().describe("Новое название"),
+        parent: z
+          .union([idOrName, z.null()])
+          .optional()
+          .describe('Новый родитель (id или название); "root" или null — перенести на верхний уровень'),
+        hidden: z.boolean().optional().describe("true — скрыть, false — показать"),
+        description: z.string().optional().describe("Описание (кроме тегов)"),
+      },
+      annotations: { idempotentHint: true },
+    },
+    wrap((a) => api().updateObject(a.kind, a.target, { name: a.name, parent: a.parent, hidden: a.hidden, description: a.description })),
+  );
+
+  server.registerTool(
+    "delete_object",
+    {
+      title: "Удалить категорию / источник / счёт / тег",
+      description:
+        "Удалить категорию, источник, счёт или тег. Сервер откажет, пока на объект ссылаются операции или вложенные объекты. " +
+        "Если нужно лишь убрать из списков — используйте update_object с hidden=true. Необратимо.",
+      inputSchema: { kind: objectKind, target: idOrName.describe("Что удаляем (id или название)") },
+      annotations: { destructiveHint: true },
+    },
+    wrap((a) => api().deleteObject(a.kind, a.target)),
+  );
+
+  server.registerTool(
+    "add_shopping_item",
+    {
+      title: "Добавить в список покупок",
+      description:
+        "Добавить позицию в список покупок. Если список один, list можно не указывать. Новые списки и цели накоплений создаются только в веб-версии.",
+      inputSchema: {
+        name: z.string().min(1).describe("Что купить"),
+        list: idOrName.optional().describe("Список покупок (id или название)"),
+        price: z.number().nonnegative().optional().describe("Ожидаемая цена"),
+        currency: common.currency,
+        comment: z.string().max(2048).optional(),
+      },
+    },
+    wrap((a) => api().addShoppingItem({ name: a.name, list: a.list, price: a.price, currency: a.currency, comment: a.comment })),
+  );
+
+  server.registerTool(
+    "update_savings_item",
+    {
+      title: "Изменить накопление / покупку",
+      description:
+        "Изменить цель накопления или позицию списка покупок по id из list_savings: название, сумму (цель или цена), валюту, комментарий; " +
+        "позицию покупок можно перенести в другой список (list).",
+      inputSchema: {
+        id: z.number().int(),
+        name: z.string().min(1).optional(),
+        amount: z.number().nonnegative().optional().describe("Целевая сумма накопления или цена покупки"),
+        currency: common.currency,
+        comment: z.string().max(2048).optional(),
+        list: idOrName.optional().describe("Другой список покупок (только для покупок)"),
+      },
+      annotations: { idempotentHint: true },
+    },
+    wrap(({ id, ...changes }) => api().updateSavingsItem(id, changes)),
+  );
+
+  server.registerTool(
+    "delete_savings_item",
+    {
+      title: "Удалить накопление / покупку",
+      description: "Удалить цель накопления или позицию списка покупок по id из list_savings. Необратимо.",
+      inputSchema: { id: z.number().int() },
+      annotations: { destructiveHint: true },
+    },
+    wrap((a) => api().deleteSavingsItem(a.id)),
   );
 }
 

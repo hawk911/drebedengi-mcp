@@ -46,8 +46,43 @@ const tr = await call("add_transfer", { amount: 5, from_account: "Сбербан
 await call("delete_transaction", { id: tr.ids[0] }, (d) => d.deleted.type === "transfer");
 const ex = await call("add_currency_exchange", { from_amount: 90, from_currency: "RUB", to_amount: 1, to_currency: "USD", account: "Сбербанк" }, (d) => d.ids.length === 2);
 await call("delete_transaction", { id: ex.ids[0] }, (d) => d.deleted.type === "exchange");
+// directories: rename / hide / move / delete
+const cat = await call("create_category", { kind: "category", name: "MCP e2e cat" }, (d) => d.id > 0);
+await call("update_object", { kind: "category", target: cat.id, name: "MCP e2e cat2", hidden: true, parent: "еда" },
+  (d) => d.after.name.endsWith("Еда / MCP e2e cat2") && d.after.hidden === true && d.before.hidden === false);
+await call("list_categories", { kind: "expense", include_hidden: true }, (d) => d.some((x) => x.id === cat.id && x.hidden && x.parent_id !== -1));
+await call("update_object", { kind: "category", target: cat.id, hidden: false, parent: "root" }, (d) => d.after.name === "MCP e2e cat2" && !d.after.hidden);
+await call("update_object", { kind: "category", target: cat.id, parent: cat.id }, undefined, true); // into itself: refused locally
+const catExp = await call("add_expense", { amount: 1, category: cat.id, account: "Сбербанк", comment: "MCP e2e" }, (d) => d.id > 0);
+await call("delete_object", { kind: "category", target: cat.id }, undefined, true); // refused: an operation refers to it
+await call("delete_transaction", { id: catExp.id }, (d) => d.deleted);
+await call("delete_object", { kind: "category", target: cat.id }, (d) => d.deleted.id === cat.id);
+const tag = await call("create_category", { kind: "tag", name: "MCP e2e tag" }, (d) => d.id > 0);
+await call("update_object", { kind: "tag", target: tag.id, name: "MCP e2e tag2", hidden: true }, (d) => d.after.name === "MCP e2e tag2");
+await call("delete_object", { kind: "tag", target: tag.id }, (d) => d.deleted.kind === "tag");
+const acc = await call("create_category", { kind: "account", name: "MCP e2e acc" }, (d) => d.id > 0);
+await call("update_object", { kind: "account", target: acc.id, name: "MCP e2e acc2", description: "e2e" }, (d) => d.after.name === "MCP e2e acc2");
+await call("delete_object", { kind: "account", target: acc.id }, (d) => d.deleted.id === acc.id);
+
+// savings and shopping lists
+await call("list_savings", {}, (d) => d.goals.length > 0 && d.shopping_lists.length > 0);
+const item = await call("add_shopping_item", { name: "MCP e2e item", list: "Список для магазина", price: 99.9, comment: "e2e" }, (d) => d.id > 0 && d.price === 99.9);
+await call("update_savings_item", { id: item.id, name: "MCP e2e item2", amount: 120 }, (d) => d.after.name === "MCP e2e item2" && d.after.price === 120);
+await call("list_savings", {}, (d) => d.shopping_lists.some((l) => l.items.some((i) => i.id === item.id && i.price === 120)));
+await call("delete_savings_item", { id: item.id }, (d) => d.deleted.id === item.id);
+await call("list_savings", {}, (d) => !JSON.stringify(d).includes("MCP e2e"));
+
+// bank SMS parsing
+const sms = ["Покупка 349.90р Карта*1234 PYATEROCHKA Баланс 10000р", "просто текст"];
+await call("parse_bank_text", { texts: sms, account: "Сбербанк", category: "еда" },
+  (d) => !d.saved && d.results[0].amount === -349.9 && d.results[0].account?.includes("Сбербанк") && d.results[1].recognized === false);
+const parsed = await call("parse_bank_text", { texts: [sms[0]], account: "Сбербанк", category: "еда", save: true }, (d) => d.saved_count === 1 && d.results[0].id > 0);
+await call("delete_transaction", { id: parsed.results[0].id }, (d) => d.deleted.amount === -349.9);
+
 // leftovers check
 await call("get_transactions", { period: "all_time", search: "MCP e2e", limit: 10 }, (d) => d.total === 0);
+await call("list_categories", { kind: "expense", include_hidden: true }, (d) => !d.some((x) => x.name.includes("MCP e2e")));
+await call("list_accounts", { include_hidden: true }, (d) => !d.some((x) => x.name.includes("MCP e2e")));
 // error paths
 await call("add_expense", { amount: 1, category: "несуществующая категория xyz", account: "Сбербанк" }, undefined, true);
 await call("delete_transaction", { id: 1 }, undefined, true);
