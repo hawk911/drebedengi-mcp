@@ -315,4 +315,74 @@ t("accumUpdatePayload: null sum_need becomes 0, other nulls stay", () => {
   console.log("PASS parseText: preview rows, defaults, save builds expense + transfer, skips incomplete");
 }
 
+
+// ---- receipts and transfer/exchange edits
+
+{
+  let seq = 500;
+  const d = fakeWith((m, a) => {
+    if (m === "setRecordList") return a.list.map((x) => ({ client_id: x.client_id, server_id: String(seq++), status: "inserted" }));
+    throw new Error(`unexpected ${m}`);
+  });
+  const res = await d.addReceipt(3, {
+    items: [{ amount: 120.5, category: "кафе" }, { amount: 79.5, category: "Транспорт", comment: "проезд" }],
+    account: "Кошелёк", date: "2026-12-18 10:15", comment: "Пятёрочка",
+  });
+  const recs = d.calls.find(([m]) => m === "setRecordList")[1].list;
+  assert.equal(recs.length, 2);
+  assert.ok(recs[0].group_id > 0 && recs[0].group_id === recs[1].group_id);
+  assert.deepEqual(recs.map((x) => [x.sum, x.budget_object_id, x.place_id, x.operation_type, x.comment, x.operation_date]), [
+    [-12050, 21, 1, 3, "Пятёрочка", "2026-12-18 10:15:00"],
+    [-7950, 22, 1, 3, "проезд", "2026-12-18 10:15:00"],
+  ]);
+  assert.deepEqual(res.items.map((x) => [x.id, x.category, x.receipt_group_id]), [[500, "Еда / Кафе", recs[0].group_id], [501, "Транспорт", recs[0].group_id]]);
+  assert.equal(res.total, -200);
+  const inc = await d.addReceipt(2, { items: [{ amount: 1, category: "Зарплата" }, { amount: 2, category: 30 }], account: 1 });
+  assert.deepEqual(d.calls.at(-1)[1].list.map((x) => [x.sum, x.operation_type]), [[100, 2], [200, 2]]);
+  assert.equal(inc.total, 3);
+  await assert.rejects(() => d.addReceipt(3, { items: [{ amount: 1, category: "Еда" }], account: 1 }), /две позиции/);
+  await assert.rejects(() => d.addReceipt(3, { items: [{ amount: 1, category: "Еда" }, { amount: 0, category: "Еда" }], account: 1 }), /положительным/);
+  n++;
+  console.log("PASS addReceipt: one group_id, per-item category/comment, income sign, checks");
+}
+
+{
+  const tr = [
+    { id: "201", operation_type: 4, place_id: "1", budget_object_id: "2", sum: "-5000", currency_id: "10", operation_date: "2024-01-11 10:00:00", server_move_id: "200", comment: "" },
+    { id: "200", operation_type: 4, place_id: "2", budget_object_id: "1", sum: "5000", currency_id: "10", operation_date: "2024-01-11 10:00:00", server_move_id: "201", comment: "" },
+  ];
+  const ex = [
+    { id: "101", operation_type: 5, place_id: "1", budget_object_id: "1", sum: "-140000", currency_id: "10", operation_date: "2024-01-12 14:07:30", server_change_id: "100" },
+    { id: "100", operation_type: 5, place_id: "1", budget_object_id: "1", sum: "40000", currency_id: "11", operation_date: "2024-01-12 14:07:30", server_change_id: "101" },
+  ];
+  const all = [...tr, ...ex];
+  const d = fakeWith((m, a) => {
+    if (m === "getRecordList") return all.filter((x) => a.idList.includes(Number(x.id)));
+    if (m === "setRecordList") return a.list.map((x) => ({ server_id: x.server_id, status: "updated" }));
+    throw new Error(`unexpected ${m}`);
+  });
+  // a transfer, addressed by its incoming half
+  const t1 = await d.updateRecord(200, { amount: 75, to_account: "Сергей", date: "2024-01-15", comment: "долг" });
+  const sent = d.calls.at(-1)[1].list;
+  assert.deepEqual(sent.map((x) => [x.server_id, x.server_move_id, x.place_id, x.budget_object_id, x.sum, x.comment, x.operation_date]), [
+    [201, 200, 1, 3, -7500, "долг", "2024-01-15 12:00:00"],
+    [200, 201, 3, 1, 7500, "долг", "2024-01-15 12:00:00"],
+  ]);
+  assert.deepEqual([t1.before.amount, t1.before.to_account], [-50, "Копилка"]);
+  assert.deepEqual([t1.after.id, t1.after.amount, t1.after.to_amount, t1.after.account, t1.after.to_account], [201, -75, 75, "Кошелёк", "Сергей"]);
+  await assert.rejects(() => d.updateRecord(201, { account: "Копилка" }), /совпадают/); // from = to
+  await assert.rejects(() => d.updateRecord(201, { category: "Еда" }), /нет категории/);
+  await assert.rejects(() => d.updateRecord(201, { to_amount: 1 }), /только для обмена/);
+  // an exchange: sold / bought amounts and currencies, other account for the bought side
+  const e1 = await d.updateRecord(101, { amount: 1500, to_amount: 420, to_account: "Копилка" });
+  assert.deepEqual(d.calls.at(-1)[1].list.map((x) => [x.server_id, x.server_change_id, x.place_id, x.budget_object_id, x.sum, x.currency_id]), [
+    [101, 100, 1, 2, -150000, 10],
+    [100, 101, 2, 1, 42000, 11],
+  ]);
+  assert.deepEqual([e1.after.amount, e1.after.currency, e1.after.to_amount, e1.after.to_currency, e1.after.to_account], [-1500, "RUB", 420, "CNY", "Копилка"]);
+  await assert.rejects(() => d.updateRecord(100, { to_currency: "RUB" }), /Валюты обмена совпадают/);
+  n++;
+  console.log("PASS updateRecord: transfer/exchange edit both linked halves, checks");
+}
+
 console.log(`ALL ${n} UNIT TESTS PASSED`);

@@ -342,6 +342,34 @@ if (!readOnly) {
   );
 
   server.registerTool(
+    "add_receipt",
+    {
+      title: "Чек на несколько категорий",
+      description:
+        "Записать один чек (или одно поступление) несколькими операциями с разными категориями: общий счёт, дата и валюта, " +
+        "у каждой позиции своя сумма и категория. Позиции связываются в группу (receipt_group_id) и показываются в Дребеденьгах одним чеком. " +
+        "Позицию потом можно изменить (update_transaction) или удалить (delete_transaction) по её id — остальные останутся.",
+      inputSchema: {
+        type: z.enum(["expense", "income"]).optional().describe("expense — расходы (по умолчанию), income — доходы"),
+        items: z
+          .array(
+            z.object({
+              amount: z.number().positive(),
+              category: idOrName.describe("Категория расхода (для income — источник дохода), id или название"),
+              comment: z.string().max(2048).optional().describe("Комментарий позиции; по умолчанию общий comment"),
+            }),
+          )
+          .min(2)
+          .describe("Позиции чека, минимум две"),
+        ...common,
+      },
+    },
+    wrap((a) =>
+      api().addReceipt(a.type === "income" ? 2 : 3, { items: a.items, account: needAccount(a), date: a.date, comment: a.comment, currency: a.currency }),
+    ),
+  );
+
+  server.registerTool(
     "add_transfer",
     {
       title: "Перевод между счетами",
@@ -394,12 +422,18 @@ if (!readOnly) {
     "update_transaction",
     {
       title: "Изменить операцию",
-      description: "Изменить расход или доход по id (только переданные поля). category — категория для расхода или источник для дохода.",
+      description:
+        "Изменить операцию по id (только переданные поля). Расход/доход: amount, category (категория расхода или источник дохода), " +
+        "account, date, comment, currency. Перевод: amount, account (откуда), to_account (куда), date, comment, currency — " +
+        "меняются обе половины. Обмен валюты: amount (продано) и currency, to_amount (получено) и to_currency, account, to_account, date, comment.",
       inputSchema: {
-        id: z.number().int(),
+        id: z.number().int().describe("id операции; для перевода/обмена — любой из двух"),
         amount: z.number().positive().optional(),
         category: idOrName.optional(),
         account: idOrName.optional(),
+        to_account: idOrName.optional().describe("Только перевод/обмен: счёт зачисления"),
+        to_amount: z.number().positive().optional().describe("Только обмен: сумма зачисления"),
+        to_currency: idOrName.optional().describe("Только обмен: валюта зачисления"),
         date: dateSchema,
         comment: z.string().max(2048).optional(),
         currency: idOrName.optional(),

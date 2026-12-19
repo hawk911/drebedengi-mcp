@@ -462,6 +462,21 @@ export class Drebedengi {
     return row;
   }
 
+  /**
+   * Merge the two enriched halves of a transfer/exchange into one row: the outgoing (negative)
+   * half is the base, the incoming half's amount/currency/account become to_amount / to_currency /
+   * to_account. Mutates and returns the base row; `dropped` is the id of the absorbed half.
+   */
+  static mergePair(a, b) {
+    const [out, inc] = a.amount < 0 ? [a, b] : [b, a];
+    out.to_amount = inc.amount;
+    out.to_currency = inc.currency;
+    out.to_account = inc.account;
+    if (out.type === "exchange") delete out.counter_account;
+    if (!out.comment && inc.comment) out.comment = inc.comment;
+    return { row: out, dropped: inc.id };
+  }
+
   async transactions(opts = {}) {
     const r = await this.ref();
     const p = { is_report: false, r_how: 1, ...this.buildFilter(opts, r) };
@@ -479,13 +494,7 @@ export class Drebedengi {
         if (!x.paired_id || drop.has(x.id)) continue;
         const twin = byId.get(x.paired_id);
         if (!twin || drop.has(twin.id)) continue;
-        const [out, inc] = x.amount < 0 ? [x, twin] : [twin, x];
-        out.to_amount = inc.amount;
-        out.to_currency = inc.currency;
-        out.to_account = inc.account;
-        if (out.type === "exchange") delete out.counter_account;
-        if (!out.comment && inc.comment) out.comment = inc.comment;
-        drop.add(inc.id);
+        drop.add(Drebedengi.mergePair(x, twin).dropped);
       }
       rows = rows.filter((x) => !drop.has(x.id));
     }
@@ -583,6 +592,42 @@ export class Drebedengi {
     return this.enrich({ ...rec, id: res.id }, await this.ref());
   }
 
+  /**
+   * Several expenses (or incomes) from one receipt: one account, date and currency, each item with
+   * its own category and amount, all sharing one group_id so the web and app show them as one receipt.
+   */
+  async addReceipt(kind, { items, account, date, comment, currency }) {
+    if (!Array.isArray(items) || items.length < 2) throw new DrebedengiError("В чеке должно быть хотя бы две позиции");
+    const place = await this.resolvePlace(account);
+    const cur = await this.resolveCurrency(currency);
+    const when = toApiDateTime(date);
+    const groupId = nextClientId();
+    const recs = [];
+    for (const it of items) {
+      if (!(Number(it.amount) > 0)) throw new DrebedengiError("amount каждой позиции должен быть положительным числом");
+      const obj = kind === OP.expense ? await this.resolveCategory(it.category) : await this.resolveSource(it.category);
+      const cents = toCents(it.amount);
+      recs.push({
+        client_id: nextClientId(),
+        place_id: Number(place.id),
+        budget_object_id: Number(obj.id),
+        sum: kind === OP.expense ? -cents : cents,
+        operation_date: when,
+        comment: it.comment ?? comment ?? "",
+        currency_id: Number(cur.id),
+        operation_type: kind,
+        is_duty: false,
+        group_id: groupId,
+      });
+    }
+    const res = await this.setRecords(recs);
+    const byClient = new Map(res.map((x) => [String(x.client_id), x.id]));
+    const r = await this.ref();
+    const rows = recs.map((x) => this.enrich({ ...x, id: byClient.get(String(x.client_id)) }, r));
+    const total = Math.round(rows.reduce((a, x) => a + x.amount, 0) * 100) / 100;
+    return { receipt_group_id: groupId, account: rows[0].account, date: when, currency: curLabel(cur), total, items: rows };
+  }
+
   async addTransfer({ amount, fromAccount, toAccount, date, comment, currency }) {
     if (!(Number(amount) > 0)) throw new DrebedengiError("amount должен быть положительным числом");
     const from = await this.resolvePlace(fromAccount);
@@ -630,8 +675,9 @@ export class Drebedengi {
     const rec = raw.find((x) => Number(x.id) === Number(id));
     if (!rec) throw new DrebedengiError(`Операция ${id} не найдена`);
     const type = Number(rec.operation_type);
-    if (type !== OP.expense && type !== OP.income) {
-      throw new DrebedengiError("Редактировать можно только расходы и доходы. Перевод/обмен удалите и создайте заново.");
+    if (type === OP.transfer || type === OP.exchange) return this.updatePair(rec, changes);
+    for (const k of ["to_account", "to_amount", "to_currency"]) {
+      if (changes[k] !== undefined) throw new DrebedengiError(`${k} меняется только у перевода или обмена валюты`);
     }
     const out = {
       server_id: Number(rec.id),
@@ -661,6 +707,66 @@ export class Drebedengi {
     if (changes.currency !== undefined) out.currency_id = Number((await this.resolveCurrency(changes.currency)).id);
     await this.setRecords([out]);
     return { before: this.enrich(rec, r), after: this.enrich({ ...rec, ...out, id: rec.id }, await this.ref()) };
+  }
+
+  /** Edit a transfer or currency exchange: both halves are rewritten together, linked to each other. */
+  async updatePair(rec, changes) {
+    const type = Number(rec.operation_type);
+    const link = type === OP.transfer ? "server_move_id" : "server_change_id";
+    const twinId = Number(rec[link]);
+    if (!twinId) throw new DrebedengiError(`У операции ${rec.id} не найдена вторая половина`);
+    const { r, raw } = await this.getById([Number(rec.id), twinId]);
+    const twin = raw.find((x) => Number(x.id) === twinId);
+    if (!twin) throw new DrebedengiError(`Вторая половина операции ${rec.id} (${twinId}) не найдена`);
+    const [out, inc] = Number(rec.sum) < 0 ? [rec, twin] : [twin, rec];
+    if (changes.category !== undefined) throw new DrebedengiError("У перевода и обмена нет категории; меняйте account / to_account");
+    if (type === OP.transfer && (changes.to_amount !== undefined || changes.to_currency !== undefined)) {
+      throw new DrebedengiError("to_amount и to_currency — только для обмена валюты; у перевода меняйте amount и currency");
+    }
+    const half = (x, other) => ({
+      server_id: Number(x.id),
+      [link]: Number(other.id),
+      place_id: Number(x.place_id),
+      budget_object_id: Number(x.budget_object_id),
+      sum: Number(x.sum),
+      operation_date: x.operation_date,
+      comment: x.comment || "",
+      currency_id: Number(x.currency_id),
+      operation_type: type,
+      is_duty: isTrue(x.is_duty),
+    });
+    const o = half(out, inc);
+    const i = half(inc, out);
+    const positive = (v, k) => {
+      if (!(Number(v) > 0)) throw new DrebedengiError(`${k} должен быть положительным числом`);
+      return toCents(v);
+    };
+    if (changes.account !== undefined) o.place_id = i.budget_object_id = Number((await this.resolvePlace(changes.account)).id);
+    if (changes.to_account !== undefined) i.place_id = o.budget_object_id = Number((await this.resolvePlace(changes.to_account)).id);
+    if (changes.date !== undefined) o.operation_date = i.operation_date = toApiDateTime(changes.date);
+    if (changes.comment !== undefined) o.comment = i.comment = changes.comment;
+    if (type === OP.transfer) {
+      if (changes.amount !== undefined) {
+        const cents = positive(changes.amount, "amount");
+        o.sum = -cents;
+        i.sum = cents;
+      }
+      if (changes.currency !== undefined) o.currency_id = i.currency_id = Number((await this.resolveCurrency(changes.currency)).id);
+      if (o.place_id === i.place_id) throw new DrebedengiError("Счета перевода совпадают");
+    } else {
+      if (changes.amount !== undefined) o.sum = -positive(changes.amount, "amount");
+      if (changes.to_amount !== undefined) i.sum = positive(changes.to_amount, "to_amount");
+      if (changes.currency !== undefined) o.currency_id = Number((await this.resolveCurrency(changes.currency)).id);
+      if (changes.to_currency !== undefined) i.currency_id = Number((await this.resolveCurrency(changes.to_currency)).id);
+      if (o.currency_id === i.currency_id) throw new DrebedengiError("Валюты обмена совпадают");
+    }
+    await this.setRecords([o, i]);
+    const view = (a, b, ref) => Drebedengi.mergePair(this.enrich(a, ref), this.enrich(b, ref)).row;
+    const after = await this.ref();
+    return {
+      before: view(out, inc, r),
+      after: view({ ...out, ...o, id: out.id }, { ...inc, ...i, id: inc.id }, after),
+    };
   }
 
   async deleteRecord(id) {

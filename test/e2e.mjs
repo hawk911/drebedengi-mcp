@@ -43,8 +43,13 @@ await call("delete_transaction", { id: exp.id }, (d) => d.deleted.id === exp.id)
 const inc = await call("add_income", { amount: 10, source: "Фазерлинк", account: "Сбербанк", date: "2026-11-07 09:30" }, (d) => d.amount === 10 && d.date === "2026-11-07 09:30:00");
 await call("delete_transaction", { id: inc.id }, (d) => d.deleted);
 const tr = await call("add_transfer", { amount: 5, from_account: "Сбербанк", to_account: "Газпромбанк", comment: "MCP e2e" }, (d) => d.ids.length === 2);
+await call("update_transaction", { id: tr.ids[1], amount: 7, comment: "MCP e2e upd" }, (d) => d.after.amount === -7 && d.after.to_amount === 7 && d.after.comment === "MCP e2e upd");
 await call("delete_transaction", { id: tr.ids[0] }, (d) => d.deleted.type === "transfer");
+const rc = await call("add_receipt", { items: [{ amount: 10, category: "еда" }, { amount: 5.5, category: "еда", comment: "позиция 2" }], account: "Сбербанк", comment: "MCP e2e" },
+  (d) => d.items.length === 2 && d.total === -15.5 && d.items.every((x) => x.receipt_group_id === d.receipt_group_id));
+for (const x of rc.items ?? []) await call("delete_transaction", { id: x.id }, (d) => d.deleted);
 const ex = await call("add_currency_exchange", { from_amount: 90, from_currency: "RUB", to_amount: 1, to_currency: "USD", account: "Сбербанк" }, (d) => d.ids.length === 2);
+await call("update_transaction", { id: ex.ids[0], amount: 180, to_amount: 2 }, (d) => d.after.amount === -180 && d.after.to_amount === 2);
 await call("delete_transaction", { id: ex.ids[0] }, (d) => d.deleted.type === "exchange");
 // directories: rename / hide / move / delete
 const cat = await call("create_category", { kind: "category", name: "MCP e2e cat" }, (d) => d.id > 0);
